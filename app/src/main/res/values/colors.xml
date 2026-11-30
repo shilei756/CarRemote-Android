@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_night">#0B0B0B</color>
+    <color name="widget_ink">#F6F6F6</color>
+    <color name="widget_dim">#9E9E9E</color>
+    <color name="widget_cell">#1A1A1A</color>
+</resources>

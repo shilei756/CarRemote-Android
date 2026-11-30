@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>CAKOCHE 3D</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  #c { display: block; width: 100%; height: 100%; touch-action: none; }
+  #msg { position: absolute; left: 0; right: 0; top: 50%; transform: translateY(-50%);
+         text-align: center; color: rgba(40,40,40,0.72); font: 13px sans-serif;
+         pointer-events: none; z-index: 10; white-space: pre-wrap; padding: 0 16px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg">载入车模…</div>
+<script>
+  // 全局错误 → 屏幕显示（用户截图即可定位，无需连电脑抓日志）
+  window.__SHOWMSG = function (t) {
+    try {
+      var m = document.getElementById("msg");
+      if (m) { m.style.display = "block"; m.textContent = t; }
+    } catch (x) {}
+  };
+  window.onerror = function (msg, src, line, col) {
+    window.__SHOWMSG("3D 脚本错误\n" + String(msg).slice(0, 120) + "\n@" + (src||"").split("/").pop() + ":" + line);
+    return false;
+  };
+  document.addEventListener("DOMContentLoaded", function () {
+    setTimeout(function () {
+      var m = document.getElementById("msg");
+      if (m && m.style.display !== "none" && !window.__MODEL_OK) {
+        window.__SHOWMSG("3D 环境就绪，但未收到加载指令\n(3Dv5)");
+      }
+    }, 10000);
+  });
+</script>
+<script src="three.min.js"></script>
+<script src="GLTFLoader.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("c");
+  var msg = document.getElementById("msg");
+
+  // 1.2.8b：改走 shouldInterceptRequest 假域名（部分 ROM 对 file:// 页面整块不渲染）；
+  // WebViewClient 会把 appassets.local 全部请求映射到 assets/3d/ 下
+  var ASSET_BASE = "https://appassets.local/3d/";
+
+  if (typeof THREE === "undefined") {
+    window.__SHOWMSG("three.js 加载失败（文件缺失或损坏）\n(3Dv5)");
+    return;
+  }
+  var renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas: canvas, antialias: true, alpha: true });
+  } catch (e) {
+    window.__SHOWMSG("WebGL 不可用（请检查系统是否关闭了硬件加速）\n" + String(e && e.message || e).slice(0, 100) + "\n(3Dv6)");
+    if (window.CakocheBridge && CakocheBridge.onRenderVerified) {
+      CakocheBridge.onRenderVerified(false, 0, "WebGL 不可用");
+    }
+    return;
+  }
+
+  // WebGL 设备信息（真机诊断用：能区分「GPU 渲染」与「软件模拟」）
+  var GL_INFO = "";
+  try {
+    var gl0 = renderer.getContext();
+    var dbg = gl0.getExtension("WEBGL_debug_renderer_info");
+    GL_INFO = dbg ? String(gl0.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "WebGL";
+  } catch (x) { GL_INFO = "WebGL"; }
+  renderer.setClearColor(0x000000, 0);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+
+  var scene = new THREE.Scene();
+  var camera = new THREE.PerspectiveCamera(45, 1, 0.01, 1000);
+
+  // 柔和打光：半球光 + 两盏方向光。白车身需要明显灰阶对比，
+  // 否则在纸白背景上「隐形」（1.2.8 真机反馈：车模糊看不清）
+  var hemi = new THREE.HemisphereLight(0xffffff, 0x8a8a8a, 0.75);
+  scene.add(hemi);
+  var dir1 = new THREE.DirectionalLight(0xffffff, 1.05);
+  dir1.position.set(3, 6, 4);
+  scene.add(dir1);
+  var dir2 = new THREE.DirectionalLight(0xffffff, 0.45);
+  dir2.position.set(-4, 2, -3);
+  scene.add(dir2);
+  // 车内补光（默认很弱，切座舱时增强，避免内饰一片黑）
+  var ambient = new THREE.AmbientLight(0xffffff, 0.10);
+  scene.add(ambient);
+
+  var modelRoot = null;       // 当前车型根节点
+  var currentName = null;
+  var boxes = [];             // 用于裁剪/动画的可动部件
+  var wheels = [];            // 车轮网格
+  var modelRadius = 2;        // 包围球半径（用于相机距离 / 缩放）
+
+  // 相机轨道参数
+  var azimuth = Math.PI * 0.78;   // 初始斜前视角（对齐 iOS 展示角度）
+  var elevation = 0.18;
+  var distance = 6;
+  var target = new THREE.Vector3(0, 0, 0);
+  var cockpit = false;
+
+  // 交互状态
+  var dragging = false;
+  var lastX = 0, lastY = 0;
+  var pinchDist = 0;
+  var lastInteract = 0;
+  var autoSpin = true;        // 展示态自转
+  var spinSpeed = 0.0018;
+  var userZoomed = false;     // 用户手动缩放后不再自动重贴距离
+
+  // ---- 名称启发式：匹配车灯 / 车门 / 车窗 / 车轮 ----
+  function lowerName(obj) { return (obj.name || "").toLowerCase(); }
+  function hasToken(obj, tokens) {
+    var n = lowerName(obj);
+    for (var i = 0; i < tokens.length; i++) { if (n.indexOf(tokens[i]) !== -1) return true; }
+    return false;
+  }
+  var LIGHT_TOKENS = ["lamp", "light", "lon", "日行灯", "大灯", "尾灯", "刹车灯", "转向灯", "headlight", "taillight", "brake", "turn", "foglamp", "昼行", "logo_light", "indicator"];
+  var DOOR_TOKENS  = ["door", "车门", "_door", "dk", "dt", "doorl", "doorfront"];
+  var WIN_TOKENS   = ["window", "车窗", "glass", "win", "gla", "dormer", "sunroof", "天窗"];
+  var WHEEL_TOKENS = ["wheel", "tire", "tyre", "轮", "hub", "rim"];
+
+  function isLight(obj)    { return hasToken(obj, LIGHT_TOKENS); }
+  function isDoor(obj)     { return hasToken(obj, DOOR_TOKENS); }
+  function isWindow(obj)   { return hasToken(obj, WIN_TOKENS) && !isDoor(obj); }
+  function isWheel(obj)    { return hasToken(obj, WHEEL_TOKENS); }
+
+  // ---- 车灯剔除（对齐 CAKOCHE：灯永远不亮，直接移除灯网格）----
+  function cullLights(root) {
+    var toRemove = [];
+    root.traverse(function (o) {
+      if (o.isMesh && isLight(o)) toRemove.push(o);
+    });
+    toRemove.forEach(function (o) {
+      if (o.parent) o.parent.remove(o);
+    });
+  }
+
+  // ---- 收集可动部件（门/窗/轮）并保存原始变换 ----
+  function collectParts(root) {
+    boxes = [];
+    wheels = [];
+    root.traverse(function (o) {
+      if (!o.isMesh) return;
+      if (isWheel(o)) {
+        o.userData.baseQuat = o.quaternion.clone();
+        wheels.push(o);
+      } else if (isDoor(o) || isWindow(o)) {
+        var w = new THREE.Vector3();
+        o.getWorldPosition(w);
+        // 铰链近似：以车身纵向中轴为旋转轴，按当前世界位置相对中心判定左右/前后
+        o.userData.open = false;
+        o.userData.isDoor = isDoor(o);
+        o.userData.worldPos = w.clone();
+        o.userData.basePos = o.position.clone();
+        o.userData.baseQuat = o.quaternion.clone();
+        o.userData.side = (w.x >= 0 ? 1 : -1);     // 左/右
+        o.userData.front = (w.z >= 0 ? 1 : -1);    // 前/后（glTF 轴向差异，容错）
+        boxes.push(o);
+      }
+    });
+  }
+
+  // ---- 车门/车窗展开：绕纵向轴旋转 + 外移（最佳努力，无铰链数据时近似）----
+  function applyPartState(mesh, open) {
+    if (mesh.userData.open === open) return;
+    mesh.userData.open = open;
+    var dir = open ? 1 : -1;
+    if (mesh.userData.isDoor) {
+      // 门：绕 Z 轴（车纵向）旋转 ~32°，并沿侧向轻微外移
+      var q = mesh.userData.baseQuat.clone();
+      var e = new THREE.Euler(0, 0, dir * 0.55 * mesh.userData.side);
+      var dq = new THREE.Quaternion().setFromEuler(e);
+      mesh.quaternion.copy(dq.multiply(q));
+      mesh.position.copy(mesh.userData.basePos);
+      mesh.position.x += dir * 0.12 * mesh.userData.side;
+      mesh.position.y += dir * 0.04;
+    } else {
+      // 车窗：沿竖向下降（未关=降下）
+      mesh.position.copy(mesh.userData.basePos);
+      mesh.position.y -= dir * 0.22;
+    }
+  }
+
+  function onResize() {
+    var w = canvas.clientWidth, h = canvas.clientHeight;
+    if (w === 0 || h === 0) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    // 容器尺寸变化后重新贴合（用户未手动缩放时）
+    if (!userZoomed && modelRoot) updateFitDistance();
+  }
+
+  function fitModel(root) {
+    var box = new THREE.Box3().setFromObject(root);
+    var size = new THREE.Vector3();
+    var center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+    // 把模型居中到原点（Y 落到地面附近）
+    root.position.sub(center);
+    root.position.y += size.y * 0.5;
+    var sphere = size.length() * 0.5;
+    modelRadius = Math.max(0.5, sphere);
+    target.set(0, 0, 0);
+    updateFitDistance();
+    cacheCockpitAnchor(root);
+  }
+
+  // 座舱锚点：方向盘（Trumpet 命名）世界坐标，用于车内相机定位
+  var cockpitAnchor = null;
+  function cacheCockpitAnchor(root) {
+    cockpitAnchor = null;
+    root.updateMatrixWorld(true);
+    root.traverse(function (o) {
+      if (!cockpitAnchor && o.isMesh) {
+        var n = lowerName(o) + "|" + lowerName((o.material && o.material.name) || "");
+        if (n.indexOf("trumpet") >= 0) {
+          cockpitAnchor = new THREE.Vector3();
+          o.getWorldPosition(cockpitAnchor);
+        }
+      }
+    });
+  }
+
+  // 按当前视口宽高比计算相机距离：竖屏/窄容器下必须用水平 FOV 贴合，
+  // 否则车身会溢出画面（1.2.7 真机表现：车体放大到只剩白板）。
+  function updateFitDistance() {
+    var vFov = camera.fov * Math.PI / 180;
+    var hFov = 2 * Math.atan(Math.tan(vFov / 2) * (camera.aspect || 1));
+    var r = modelRadius * 1.14;                       // 14% 视觉余量
+    distance = Math.max(r / Math.sin(vFov / 2), r / Math.sin(hFov / 2));
+  }
+
+  // ---- 加载车型 ----
+  function disposeModel() {
+    if (!modelRoot) return;
+    scene.remove(modelRoot);
+    modelRoot.traverse(function (o) {
+      if (o.isMesh) {
+        if (o.geometry) o.geometry.dispose();
+        if (o.material) {
+          if (Array.isArray(o.material)) o.material.forEach(function (m) { m.dispose(); });
+          else o.material.dispose();
+        }
+      }
+    });
+    modelRoot = null;
+  }
+
+  function loadModel(rawName) {
+    if (!rawName) return;
+    var name = String(rawName).replace(/\.glb$/i, "");   // 防御：调用方可能带 .glb 后缀
+    currentName = name;
+    msg.style.display = "block";
+    msg.textContent = "载入 " + name + " 车模…";
+    var url = ASSET_BASE + "models/" + name + ".glb";
+    var loader = new THREE.GLTFLoader();
+    loader.load(url, function (gltf) {
+      disposeModel();
+      modelRoot = gltf.scene;
+      // 统一缩放/朝向容错：部分导出轴向不同，先归一化再剔除灯、收集部件
+      cullLights(modelRoot);
+      collectParts(modelRoot);
+      scene.add(modelRoot);
+      fitModel(modelRoot);
+      azimuth = Math.PI * 0.78;
+      elevation = 0.18;
+      autoSpin = true;
+      window.__MODEL_OK = true;
+      // 短暂显示加载成功确认（2 秒），用于区分「已加载但渲染不可见」
+      var meshCount = 0;
+      modelRoot.traverse(function (o) { if (o.isMesh) meshCount++; });
+      msg.style.display = "block";
+      msg.textContent = "已加载 " + name + " · " + meshCount + " 个网格";
+      setTimeout(function () { if (window.__MODEL_OK) msg.style.display = "none"; }, 2000);
+      if (window.CakocheBridge && CakocheBridge.onModelLoadedInfo) {
+        CakocheBridge.onModelLoadedInfo(name, meshCount);
+      } else if (window.CakocheBridge && CakocheBridge.onModelLoaded) {
+        CakocheBridge.onModelLoaded(name);
+      }
+      // 等两帧后做真实渲染自检（等相机/材质首帧稳定）
+      setTimeout(verifyRender, 700);
+    }, function (xhr) {
+      if (xhr && xhr.total) {
+        var p = Math.round((xhr.loaded / xhr.total) * 100);
+        msg.textContent = "载入 " + name + " · " + p + "%";
+      } else if (xhr && xhr.loaded) {
+        msg.textContent = "载入 " + name + " · " + Math.round(xhr.loaded / 1024) + "KB";
+      }
+    }, function (err) {
+      var d = "";
+      try {
+        if (err && err.target) {
+          d = "HTTP " + (err.target.status || "?") + " " + (err.target.responseText ? "" : "(无响应体)");
+        } else { d = String(err).slice(0, 120); }
+      } catch (x) { d = String(err).slice(0, 120); }
+      window.__SHOWMSG("车模加载失败\n" + name + ".glb · " + d + "\n(3Dv5)");
+      if (window.CakocheBridge && CakocheBridge.onModelError) {
+        CakocheBridge.onModelError(String(err));
+      }
+    });
+  }
+
+  // ---- 车况联动 ----
+  function setStatus(json) {
+    if (!modelRoot || !json) return;
+    var dw = json.doorsAndWindows || {};
+    boxes.forEach(function (m) { applyPartState(m, false); });
+    // 逐门：未锁=展开
+    if (dw.leftFrontDoorUnlocked)  setDoor("door", 1, 1, true);
+    if (dw.rightFrontDoorUnlocked) setDoor("door", -1, 1, true);
+    if (dw.leftRearDoorUnlocked)   setDoor("door", 1, -1, true);
+    if (dw.rightRearDoorUnlocked)  setDoor("door", -1, -1, true);
+    if (dw.trunkUnlocked)          setDoor("door", 0, -1, true);
+    if (dw.hoodUnlocked)           setDoor("door", 0, 1, true);
+    // 逐窗：未关=降下
+    if (dw.leftFrontWindowOpen)    setWin("window", 1, 1, true);
+    if (dw.rightFrontWindowOpen)   setWin("window", -1, 1, true);
+    if (dw.leftRearWindowOpen)     setWin("window", 1, -1, true);
+    if (dw.rightRearWindowOpen)    setWin("window", -1, -1, true);
+    if (dw.sunroofOpen)            setWin("window", 0, 1, true);
+  }
+
+  function setDoor(kind, side, front, open) {
+    boxes.forEach(function (m) {
+      if (!m.userData.isDoor) return;
+      var match = (side === 0 || m.userData.side === side) &&
+                  (front === 0 || m.userData.front === front);
+      if (match) applyPartState(m, open);
+    });
+  }
+  function setWin(kind, side, front, open) {
+    boxes.forEach(function (m) {
+      if (m.userData.isDoor) return;
+      var match = (side === 0 || m.userData.side === side) &&
+                  (front === 0 || m.userData.front === front);
+      if (match) applyPartState(m, open);
+    });
+  }
+
+  // ---- 真实渲染自检：直接读 WebGL 帧缓冲，确认「到底画出了多少像素」----
+  // 这是唯一可靠的判定：Android 端截屏（软件画布 / PixelCopy 坐标问题）都会误判。
+  function verifyRender() {
+    try {
+      if (!modelRoot) { reportRender(false, 0, "模型未就绪"); return; }
+      updateCamera();
+      renderer.render(scene, camera);
+      var gl = renderer.getContext();
+      var w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      if (!w || !h) { reportRender(false, 0, "画布尺寸为 0"); return; }
+      var rw = Math.max(1, Math.floor(w * 0.7));
+      var rh = Math.max(1, Math.floor(h * 0.7));
+      var rx = Math.floor((w - rw) / 2), ry = Math.floor((h - rh) / 2);
+      var buf = new Uint8Array(rw * rh * 4);
+      gl.readPixels(rx, ry, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      var painted = 0;
+      for (var i = 3; i < buf.length; i += 4) { if (buf[i] > 8) painted++; }
+      var ratio = painted / (rw * rh);
+      reportRender(ratio >= 0.015, ratio, GL_INFO + " · " + w + "x" + h);
+    } catch (e) {
+      reportRender(false, 0, "readPixels 异常: " + String(e && e.message || e).slice(0, 60));
+    }
+  }
+
+  function reportRender(ok, ratio, info) {
+    var pct = (Math.round(ratio * 1000) / 10);
+    if (!ok) window.__SHOWMSG("3D 渲染自检未通过\n" + info + " · 覆盖 " + pct + "%");
+    if (window.CakocheBridge && CakocheBridge.onRenderVerified) {
+      try { CakocheBridge.onRenderVerified(!!ok, pct, String(info)); } catch (x) {}
+    }
+  }
+
+  // 供离线取帧使用：固定视角渲染一帧（不做自转）
+  function setView(azRad, elRad) {
+    azimuth = azRad; elevation = elRad; autoSpin = false; lastInteract = now();
+    updateCamera();
+    renderer.render(scene, camera);
+  }
+
+  // ---- 座舱（车内）视角：隐藏外观件只看内饰 + 舱内机位 + 补光 ----
+  function isInteriorName(n) {
+    return n.indexOf("_int") >= 0 || n.indexOf("int_p") >= 0 || n.indexOf("int_") >= 0 || n.indexOf("trumpet") >= 0;
+  }
+  function applyCockpitVisibility(on) {
+    if (!modelRoot) return;
+    modelRoot.traverse(function (o) {
+      if (!o.isMesh) return;
+      var n = lowerName(o) + "|" + lowerName((o.material && o.material.name) || "");
+      if (isInteriorName(n)) { o.visible = true; }
+      else { o.visible = !on; }
+    });
+  }
+  function setCockpit(on) {
+    cockpit = !!on;
+    applyCockpitVisibility(cockpit);
+    ambient.intensity = cockpit ? 0.62 : 0.10;
+    hemi.intensity = cockpit ? 0.95 : 0.75;
+    if (cockpit) {
+      elevation = 0.10;
+      distance = modelRadius * 0.22;
+      azimuth = 0;
+    } else updateFitDistance();
+  }
+
+  // ---- 交互 ----
+  function updateCamera() {
+    var d = distance;
+    if (cockpit && cockpitAnchor) {
+      // 车内：绕方向盘锚点小半径环绕（拖拽可环视座舱）
+      var ax = cockpitAnchor.x + d * Math.cos(elevation) * Math.sin(azimuth);
+      var ay = cockpitAnchor.y + d * Math.sin(elevation) + modelRadius * 0.10;
+      var az = cockpitAnchor.z + d * Math.cos(elevation) * Math.cos(azimuth);
+      camera.position.set(ax, ay, az);
+      camera.lookAt(cockpitAnchor.x, cockpitAnchor.y - modelRadius * 0.02, cockpitAnchor.z - modelRadius * 0.38);
+      return;
+    }
+    var cx = target.x + d * Math.cos(elevation) * Math.sin(azimuth);
+    var cy = target.y + d * Math.sin(elevation) + modelRadius * 0.1;
+    var cz = target.z + d * Math.cos(elevation) * Math.cos(azimuth);
+    camera.position.set(cx, cy, cz);
+    camera.lookAt(target.x, target.y, target.z);
+  }
+
+  function now() { return (new Date()).getTime(); }
+
+  canvas.addEventListener("pointerdown", function (e) {
+    dragging = true; lastX = e.clientX; lastY = e.clientY; lastInteract = now();
+    autoSpin = false;
+    if (e.pointerId !== undefined) { try { canvas.setPointerCapture(e.pointerId); } catch (x) {} }
+  });
+  canvas.addEventListener("pointermove", function (e) {
+    if (!dragging) return;
+    var dx = e.clientX - lastX, dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+    azimuth -= dx * 0.0085;
+    elevation += dy * 0.006;
+    elevation = Math.max(-0.35, Math.min(1.3, elevation));
+    lastInteract = now();
+  });
+  function endDrag(e) { dragging = false; lastInteract = now(); }
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("pointerleave", endDrag);
+
+  // 双击复位
+  var lastTap = 0;
+  canvas.addEventListener("pointerup", function (e) {
+    var t = now();
+    if (t - lastTap < 300) { azimuth = Math.PI * 0.78; elevation = cockpit ? 0.05 : 0.18; lastInteract = now(); }
+    lastTap = t;
+  });
+
+  // 捏合缩放
+  canvas.addEventListener("touchstart", function (e) {
+    if (e.touches.length === 2) {
+      var dx = e.touches[0].clientX - e.touches[1].clientX;
+      var dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDist = Math.sqrt(dx * dx + dy * dy);
+      autoSpin = false; lastInteract = now();
+    }
+  }, { passive: true });
+  canvas.addEventListener("touchmove", function (e) {
+    if (e.touches.length === 2 && pinchDist > 0) {
+      var dx = e.touches[0].clientX - e.touches[1].clientX;
+      var dy = e.touches[0].clientY - e.touches[1].clientY;
+      var d = Math.sqrt(dx * dx + dy * dy);
+      var factor = d / pinchDist;
+      distance *= 1 / factor;
+      distance = Math.max(modelRadius * 0.5, Math.min(modelRadius * 6, distance));
+      pinchDist = d; lastInteract = now(); userZoomed = true;
+    }
+  }, { passive: true });
+  canvas.addEventListener("touchend", function () { pinchDist = 0; lastInteract = now(); });
+
+  // ---- 渲染循环 ----
+  var lastFrame = now();
+  function loop() {
+    var t = now();
+    var dt = (t - lastFrame) / 1000; lastFrame = t;
+    if (autoSpin && !dragging && (t - lastInteract) > 2500) {
+      azimuth += spinSpeed;
+    }
+    // 车轮滚动
+    if (wheels.length) {
+      wheels.forEach(function (w) { w.rotation.x += dt * 3.0; });
+    }
+    updateCamera();
+    renderer.render(scene, camera);
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener("resize", onResize);
+  onResize();
+  requestAnimationFrame(loop);
+
+  // ---- 暴露给 Kotlin 的接口 ----
+  window.CakocheCar = {
+    loadModel: loadModel,
+    setStatus: setStatus,
+    setCockpit: setCockpit,
+    setView: setView,
+    verify: verifyRender,
+    reset: function () { azimuth = Math.PI * 0.78; elevation = cockpit ? 0.05 : 0.18; lastInteract = now(); }
+  };
+
+  if (window.CakocheBridge && CakocheBridge.onReady) CakocheBridge.onReady();
+})();
+</script>
+</body>
+</html>
