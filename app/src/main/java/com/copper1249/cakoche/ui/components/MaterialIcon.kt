@@ -8,8 +8,10 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DirectionsCar
@@ -83,5 +85,7 @@ private fun materialImageVector(name: String): ImageVector = when (name) {
     "info.circle", "info" -> Icons.Filled.Info
     "clock", "history" -> Icons.Filled.History
     "person", "person.crop.circle.fill" -> Icons.Filled.Person
+    "pencil", "edit" -> Icons.Filled.Edit
+    "arrow.triangle.2.circlepath" -> Icons.Filled.Cached
     else -> Icons.Filled.Search
 }
